@@ -36,7 +36,7 @@ You'll be asked for your Craft Console username (or email) and API key. You can 
 craft-console login --username=you@example.com --key=your-api-key
 ```
 
-The credentials are checked before they're saved to `~/.craft-console/config.json`, which only your user can read. `craft-console logout` deletes that file.
+The credentials are checked before they're saved to `~/.config/craft-console/config.json` (or `$XDG_CONFIG_HOME/craft-console/config.json`), which only your user can read. `craft-console logout` deletes that file.
 
 ### Environment variables
 
@@ -45,7 +45,7 @@ The credentials are checked before they're saved to `~/.craft-console/config.jso
 | `CRAFT_CONSOLE_USERNAME` | Username or email. Used together with `CRAFT_CONSOLE_API_KEY`. |
 | `CRAFT_CONSOLE_API_KEY` | API key. Used together with `CRAFT_CONSOLE_USERNAME`. |
 | `CRAFT_CONSOLE_ORG` | Organization slug to work within, or `personal` for your own account. |
-| `CRAFT_CONSOLE_CONFIG` | Path to the config file, instead of `~/.craft-console/config.json`. |
+| `CRAFT_CONSOLE_CONFIG` | Path to the config file, instead of `~/.config/craft-console/config.json`. |
 
 Each variable can be exported in your shell profile or set in the `.env` file of the Craft project you're working in. Exported variables win, then the project's `.env`, then whatever `login` and `org:switch` saved. So a client site can carry its own organization:
 

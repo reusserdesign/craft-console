@@ -63,6 +63,29 @@ class ConfigRepository
     }
 
     /**
+     * Move a configuration file from an older location into this one, unless
+     * this one already exists.
+     */
+    public function migrateFrom(string $legacyPath): static
+    {
+        if (file_exists($this->path) || ! file_exists($legacyPath)) {
+            return $this;
+        }
+
+        if (! is_dir(dirname($this->path))) {
+            mkdir(dirname($this->path), 0700, true);
+        }
+
+        rename($legacyPath, $this->path);
+        chmod($this->path, 0600);
+
+        // Only remove the old directory when nothing else was kept in it.
+        @rmdir(dirname($legacyPath));
+
+        return $this;
+    }
+
+    /**
      * Delete the configuration file.
      */
     public function flush(): static

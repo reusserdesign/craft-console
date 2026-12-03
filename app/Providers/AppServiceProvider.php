@@ -15,7 +15,15 @@ class AppServiceProvider extends ServiceProvider
     public function register(): void
     {
         $this->app->singleton(ConfigRepository::class, function () {
-            return new ConfigRepository($this->configPath());
+            $config = new ConfigRepository($this->configPath());
+
+            // Earlier versions kept the config in ~/.craft-console, so carry
+            // it over to the new location instead of asking to log in again.
+            if (! $this->env('CRAFT_CONSOLE_CONFIG')) {
+                $config->migrateFrom($this->homePath().'/.craft-console/config.json');
+            }
+
+            return $config;
         });
 
         $this->app->singleton(Environment::class, function () {
@@ -50,9 +58,17 @@ class AppServiceProvider extends ServiceProvider
             return $path;
         }
 
-        $home = $_SERVER['HOME'] ?? $_SERVER['USERPROFILE'] ?? sys_get_temp_dir();
+        $base = $this->env('XDG_CONFIG_HOME') ?? $this->homePath().'/.config';
 
-        return $home.'/.craft-console/config.json';
+        return $base.'/craft-console/config.json';
+    }
+
+    /**
+     * Get the current user's home directory.
+     */
+    protected function homePath(): string
+    {
+        return $_SERVER['HOME'] ?? $_SERVER['USERPROFILE'] ?? sys_get_temp_dir();
     }
 
     /**
