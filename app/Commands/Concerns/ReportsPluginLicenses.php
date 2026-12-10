@@ -82,6 +82,7 @@ trait ReportsPluginLicenses
             },
             'onPackagist' => $releases !== null,
             'latestEligibleVersion' => $license ? ($current['latestEligibleVersion'] ?? null) : null,
+            'latestEligibleBasis' => $license ? $eligibility->basis() : null,
             'latestVersion' => $eligibility->latestVersion(),
             'majors' => $license ? $eligibility->majors($plugin['version'])->all() : [],
             'exceedsLicense' => $license !== null && $eligibility->exceeds($plugin['version']),
@@ -139,6 +140,12 @@ trait ReportsPluginLicenses
             if ($report['attachedToOtherCraftLicense']) {
                 warning("{$handle}'s license is attached to a different Craft license (#{$report['license']['cmsLicenseId']}).");
             }
+        }
+
+        $capped = $reports->where('latestEligibleBasis', 'lastAllowedVersion')->pluck('handle');
+
+        if ($capped->isNotEmpty()) {
+            warning('Expired plugin licenses are capped at the last version they ran while licensed, not the last release before expiry: '.$capped->join(', ').'.');
         }
 
         $missing = $reports->where('status', 'not-found')->pluck('handle');

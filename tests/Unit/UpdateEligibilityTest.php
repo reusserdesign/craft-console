@@ -30,6 +30,35 @@ it('finds the newest release published before an expired license lapsed', functi
         ->and($eligibility->exceeds('5.7.1'))->toBeFalse();
 });
 
+it('caps an expired license at its last allowed version rather than by release date', function () {
+    $eligibility = new UpdateEligibility(
+        ['expirable' => true, 'expiresOn' => '2026-11-27T00:00:00+00:00', 'lastAllowedVersion' => '5.12.0'],
+        releases(),
+        CarbonImmutable::parse('2026-12-10'),
+    );
+
+    expect($eligibility->basis())->toBe('lastAllowedVersion')
+        ->and($eligibility->ceiling())->toBe('5.12.0')
+        ->and($eligibility->latestReleasedBeforeExpiry())->toBe('5.12.3')
+        ->and($eligibility->latestEligibleVersion())->toBe('5.12.0')
+        ->and($eligibility->lockedVersions()->all())->toBe(['5.12.3'])
+        ->and($eligibility->exceeds('5.12.3'))->toBeTrue()
+        ->and($eligibility->exceeds('5.12.1'))->toBeTrue()
+        ->and($eligibility->exceeds('5.12.0'))->toBeFalse();
+});
+
+it('ignores the last allowed version while the license is active', function () {
+    $eligibility = new UpdateEligibility(
+        ['expirable' => true, 'expiresOn' => '2027-04-01T00:00:00+00:00', 'lastAllowedVersion' => '5.7.1'],
+        releases(),
+        CarbonImmutable::parse('2026-11-25'),
+    );
+
+    expect($eligibility->basis())->toBe('active')
+        ->and($eligibility->latestEligibleVersion())->toBe('5.12.3')
+        ->and($eligibility->exceeds('5.12.3'))->toBeFalse();
+});
+
 it('covers every release while the license is active', function () {
     $eligibility = new UpdateEligibility(
         ['expirable' => true, 'expiresOn' => '2027-04-01T00:00:00+00:00'],

@@ -261,12 +261,37 @@ class LicenseCommand extends Command
 
             warning("Updates ended {$expiresOn}. {$reach} Renewing ({$price}) unlocks Craft {$latest}.");
 
+            $this->explainCap($eligibility);
+
             return;
         }
 
         $renewal = ($license['autoRenew'] ?? false) ? 'It renews automatically' : "Renewal is {$price}";
 
         info("Updates are active until {$expiresOn}, so every release so far (up to Craft {$latest}) is covered. {$renewal}.");
+
+        if (! ($license['autoRenew'] ?? false)) {
+            info('If it lapses, Craft Console caps it at the last version this site ran while licensed, so update before then.');
+        }
+    }
+
+    /**
+     * Explain where an expired license's cap comes from.
+     */
+    protected function explainCap(UpdateEligibility $eligibility): void
+    {
+        if ($eligibility->basis() === 'releaseDate') {
+            warning('Craft Console has no last allowed version on record for this license, so this is estimated from release dates. Craft Console may allow less.');
+
+            return;
+        }
+
+        $ceiling = $eligibility->ceiling();
+        $byDate = $eligibility->latestReleasedBeforeExpiry();
+
+        if ($byDate !== null && version_compare($byDate, $ceiling, '>')) {
+            warning("Expired licenses are capped at the last version they ran while licensed ({$ceiling}), not the last release before expiry ({$byDate}). Installing anything newer than {$ceiling} needs a renewal.");
+        }
     }
 
     /**
@@ -307,6 +332,7 @@ class LicenseCommand extends Command
                 'expired' => $eligibility->hasExpired(),
                 'expiresOn' => $eligibility->expiresOn()?->toIso8601String(),
                 'latestEligibleVersion' => $eligibility->latestEligibleVersion(),
+                'latestEligibleBasis' => $eligibility->basis(),
                 'latestVersion' => $eligibility->latestVersion(),
                 'versionsNeedingRenewal' => $eligibility->lockedVersions()->all(),
                 'majors' => $eligibility->majors($project->craftVersion())->all(),

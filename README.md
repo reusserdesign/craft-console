@@ -86,7 +86,7 @@ It finds the project's license key the same way Craft does: the `CRAFT_LICENSE_K
 
 - the edition, domain, owner, renewal price and auto-renew setting
 - the installed Craft version (from `composer.lock`) and the edition in the project config
-- the **latest eligible version**: the newest stable Craft release published before the license's updates expired, which is as far as the site can update without renewing
+- the **latest eligible version**: as far as the site can update without renewing. An active license covers every release. An expired one is capped at its `lastAllowedVersion`, the last version Craft Console saw it run while licensed, not the last release before it expired; anything newer is flagged in the control panel. If Craft Console has no `lastAllowedVersion` on record, it's estimated from release dates and says so
 - a breakdown for each major version from the installed one up (a Craft 3 site sees 3.x, 4.x and 5.x), with the latest eligible release, the latest release, and how many releases need a renewal
 - a warning if the installed version is already past what the license allows, or if the project's edition doesn't match the license
 - every plugin in the project config: its installed version and edition, when its license's updates end, the latest release its license covers in the installed major version, the latest release overall, and its renewal price. Plugin license keys stored as `$ENV_VAR` references are read from the project's `.env`.
@@ -99,6 +99,8 @@ Plugin licenses are searched in the account that owns the Craft license first. P
 craft-console license --json   # everything above, for scripts
 craft-console license --key    # print the project's license key (no API call)
 ```
+
+In `--json`, `latestEligibleBasis` says where each latest eligible version comes from: `perpetual`, `active`, `lastAllowedVersion`, or `releaseDate` (an estimate).
 
 ### Craft licenses
 

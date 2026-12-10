@@ -2,6 +2,7 @@
 
 use Carbon\CarbonImmutable;
 use Illuminate\Http\Client\Request;
+use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Http;
 use LaravelZero\Framework\Exceptions\ConsoleException;
 
@@ -25,6 +26,7 @@ it('shows the license for an expired project and the version it can reach', func
             'expired' => true,
             'autoRenew' => false,
             'renewalPrice' => '99.00',
+            'lastAllowedVersion' => '5.7.1',
         ])])),
         craftnet('package/craftcms/cms*') => $this->releases,
     ]);
@@ -33,9 +35,10 @@ it('shows the license for an expired project and the version it can reach', func
         ->expectsOutputToContain('2026-04-01 (expired)')
         ->expectsPromptsTable(
             ['Craft', 'Latest eligible', 'Latest release', 'Needs renewal'],
-            [['5.x (installed)', '5.8.0', '5.12.3', 'Yes (2 newer releases)']],
+            [['5.x (installed)', '5.7.1', '5.12.3', 'Yes (3 newer releases)']],
         )
-        ->expectsPromptsWarning('Updates ended 2026-04-01. This site can update as far as Craft 5.8.0. Renewing ($99.00/year) unlocks Craft 5.12.3.')
+        ->expectsPromptsWarning('Updates ended 2026-04-01. This site can update as far as Craft 5.7.1. Renewing ($99.00/year) unlocks Craft 5.12.3.')
+        ->expectsPromptsWarning('Expired licenses are capped at the last version they ran while licensed (5.7.1), not the last release before expiry (5.8.0). Installing anything newer than 5.7.1 needs a renewal.')
         ->assertSuccessful();
 
     Http::assertSent(fn (Request $request) => ($request->data()['search'] ?? null) === str_repeat('K', 250));
@@ -49,12 +52,32 @@ it('warns when the installed version is newer than the license allows', function
             'key' => str_repeat('K', 250),
             'expiresOn' => '2026-04-01T00:00:00+00:00',
             'expired' => true,
+            'lastAllowedVersion' => '5.8.0',
         ])])),
         craftnet('package/craftcms/cms*') => $this->releases,
     ]);
 
     $this->artisan('license', ['path' => $path])
         ->expectsPromptsWarning('Craft 5.12.0 is newer than this license allows (5.8.0). Renew ($99.00/year) or the control panel will flag it.')
+        ->assertSuccessful();
+});
+
+it('estimates from release dates when an expired license has no last allowed version', function () {
+    $path = fakeCraftProject('5.7.1');
+
+    Http::fake([
+        craftnet('licenses/cms*') => Http::response(licensePage([cmsLicense([
+            'key' => str_repeat('K', 250),
+            'expiresOn' => '2026-04-01T00:00:00+00:00',
+            'expired' => true,
+            'lastAllowedVersion' => null,
+        ])])),
+        craftnet('package/craftcms/cms*') => $this->releases,
+    ]);
+
+    $this->artisan('license', ['path' => $path])
+        ->expectsPromptsWarning('Updates ended 2026-04-01. This site can update as far as Craft 5.8.0. Renewing ($99.00/year) unlocks Craft 5.12.3.')
+        ->expectsPromptsWarning('Craft Console has no last allowed version on record for this license, so this is estimated from release dates. Craft Console may allow less.')
         ->assertSuccessful();
 });
 
@@ -211,4 +234,60 @@ it('words the renewal summary for a single license', function () {
     $this->artisan('license', ['path' => $path])
         ->expectsPromptsInfo('Renewing this license costs $99.00/year.')
         ->assertSuccessful();
+});
+
+/**
+ * A project updated past its expired licenses, as Craft Console sees it:
+ * Craft and SEOmatic are capped at the versions they last ran while licensed.
+ */
+function fakeCappedProject(string $craft, string $seomatic): string
+{
+    Http::fake([
+        craftnet('licenses/cms*') => Http::response(licensePage([cmsLicense([
+            'key' => str_repeat('K', 250),
+            'expiresOn' => '2026-11-27T00:00:00+00:00',
+            'expired' => true,
+            'lastAllowedVersion' => '5.12.0',
+        ])])),
+        craftnet('licenses/plugins?*SEOKEY123*') => Http::response(licensePage([pluginLicense([
+            'key' => 'SEOKEY123',
+            'expiresOn' => '2026-11-27T00:00:00+00:00',
+            'expired' => true,
+            'lastAllowedVersion' => '5.1.0',
+        ])])),
+        craftnet('package/craftcms/cms*') => Http::response(['releases' => releases()]),
+        craftnet('package/nystudio107/craft-seomatic*') => Http::response(['releases' => [
+            ['version' => '5.1.24', 'time' => '2026-11-24 05:54:35'],
+            ['version' => '5.1.0', 'time' => '2026-01-01 00:00:00'],
+        ]]),
+    ]);
+
+    return fakeCraftProject($craft, [
+        'composer.lock' => json_encode(['packages' => [
+            ['name' => 'craftcms/cms', 'version' => $craft],
+            ['name' => 'nystudio107/craft-seomatic', 'version' => $seomatic, 'type' => 'craft-plugin', 'extra' => ['handle' => 'seomatic']],
+        ]]),
+        'config/project/project.yaml' => "system:\n  edition: pro\nplugins:\n  seomatic:\n    edition: standard\n    licenseKey: SEOKEY123\n",
+    ]);
+}
+
+it('caps expired licenses at their last allowed version, not the last release before expiry', function () {
+    CarbonImmutable::setTestNow('2026-12-10');
+
+    $path = fakeCappedProject('5.12.0', '5.1.0');
+
+    $this->withoutMockingConsoleOutput()->artisan('license', ['path' => $path, '--json' => true]);
+
+    $json = json_decode(Artisan::output(), true);
+
+    expect($json['updates'])->toMatchArray([
+        'latestEligibleVersion' => '5.12.0',
+        'latestEligibleBasis' => 'lastAllowedVersion',
+        'versionsNeedingRenewal' => ['5.12.3'],
+        'installedExceedsLicense' => false,
+    ])->and($json['plugins'][0])->toMatchArray([
+        'latestEligibleVersion' => '5.1.0',
+        'latestEligibleBasis' => 'lastAllowedVersion',
+        'exceedsLicense' => false,
+    ]);
 });

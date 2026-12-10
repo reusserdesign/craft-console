@@ -6,8 +6,11 @@ use Carbon\CarbonImmutable;
 use Illuminate\Support\Collection;
 
 /**
- * Works out which Craft releases a license can install. A license that
- * expires still runs, but only on releases published before it expired.
+ * Works out which releases a license can install. An active or perpetual
+ * license covers every release. Once a license expires, Craft Console caps it
+ * at its lastAllowedVersion: the newest version it saw running while the
+ * license was active, not the newest release published before expiry. When
+ * that isn't known, the release date is the best estimate.
  */
 class UpdateEligibility
 {
@@ -64,6 +67,59 @@ class UpdateEligibility
     }
 
     /**
+     * Get the version an expired license is capped at, as Craft Console
+     * enforces it, or null when there is no cap or it isn't known.
+     */
+    public function ceiling(): ?string
+    {
+        $version = $this->license['lastAllowedVersion'] ?? null;
+
+        return $this->hasExpired() && filled($version) ? (string) $version : null;
+    }
+
+    /**
+     * Describe where the eligible versions come from: "perpetual", "active",
+     * "lastAllowedVersion" (Craft Console's cap for an expired license), or
+     * "releaseDate" (an estimate, when an expired license has no cap on record).
+     */
+    public function basis(): string
+    {
+        return match (true) {
+            $this->isPerpetual() => 'perpetual',
+            ! $this->hasExpired() => 'active',
+            $this->ceiling() !== null => 'lastAllowedVersion',
+            default => 'releaseDate',
+        };
+    }
+
+    /**
+     * Get the newest release published before the license expired, which
+     * is what the license would allow if Craft Console capped it by date.
+     */
+    public function latestReleasedBeforeExpiry(): ?string
+    {
+        $expiresOn = $this->expiresOn();
+
+        return $expiresOn === null
+            ? $this->latestVersion()
+            : $this->releases->first(fn ($release) => $release['time']->lte($expiresOn))['version'] ?? null;
+    }
+
+    /**
+     * Determine if the license can install the given release.
+     *
+     * @param  array{version: string, time: CarbonImmutable}  $release
+     */
+    protected function allows(array $release): bool
+    {
+        return match ($this->basis()) {
+            'perpetual', 'active' => true,
+            'lastAllowedVersion' => version_compare($release['version'], $this->ceiling(), '<='),
+            default => $release['time']->lte($this->expiresOn()),
+        };
+    }
+
+    /**
      * Get the newest stable release.
      */
     public function latestVersion(): ?string
@@ -72,37 +128,24 @@ class UpdateEligibility
     }
 
     /**
-     * Get the newest release the license can install: the newest release
-     * published before it expired, or the newest overall when it is still
-     * active or never expires.
+     * Get the newest release the license can install: the newest overall
+     * while it is active or never expires, otherwise the newest release at
+     * or below its cap.
      */
     public function latestEligibleVersion(): ?string
     {
-        $expiresOn = $this->expiresOn();
-
-        if ($expiresOn === null) {
-            return $this->latestVersion();
-        }
-
-        return $this->releases->first(fn ($release) => $release['time']->lte($expiresOn))['version'] ?? null;
+        return $this->releases->first(fn ($release) => $this->allows($release))['version'] ?? null;
     }
 
     /**
-     * Get the releases published after the license expired, which need a
-     * renewal to install.
+     * Get the releases that need a renewal to install.
      *
      * @return Collection<int, string>
      */
     public function lockedVersions(): Collection
     {
-        $expiresOn = $this->expiresOn();
-
-        if ($expiresOn === null) {
-            return collect();
-        }
-
         return $this->releases
-            ->filter(fn ($release) => $release['time']->gt($expiresOn))
+            ->reject(fn ($release) => $this->allows($release))
             ->pluck('version')
             ->values();
     }
@@ -115,16 +158,13 @@ class UpdateEligibility
      */
     public function majors(?string $installedVersion = null): Collection
     {
-        $expiresOn = $this->expiresOn();
         $from = static::majorOf($installedVersion);
 
         return $this->releases
             ->groupBy(fn ($release) => static::majorOf($release['version']))
             ->filter(fn ($releases, $major) => $from === null || $major >= $from)
-            ->map(function (Collection $releases, int $major) use ($expiresOn) {
-                $eligible = $expiresOn === null
-                    ? $releases
-                    : $releases->filter(fn ($release) => $release['time']->lte($expiresOn));
+            ->map(function (Collection $releases, int $major) {
+                $eligible = $releases->filter(fn ($release) => $this->allows($release));
 
                 return [
                     'major' => $major,
@@ -153,6 +193,10 @@ class UpdateEligibility
     {
         if (blank($version) || ! preg_match('/^\d+(\.\d+)*$/', $version)) {
             return false;
+        }
+
+        if ($this->ceiling() !== null) {
+            return version_compare($version, $this->ceiling(), '>');
         }
 
         // Compare within the same major: a 3.x patch released after expiry is
