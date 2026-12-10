@@ -26,6 +26,8 @@ class LicenseCommand extends Command
         {--personal : Only look in your personal account}
         {--key : Only output the Craft license key}
         {--no-plugins : Skip plugin licenses}
+        {--check : Exit with an error if an installed version is newer than its license allows}
+        {--constraints : Print a vendor/package:version pin for each package an expired license caps}
         {--json : Output raw JSON}';
 
     /**
@@ -61,7 +63,11 @@ class LicenseCommand extends Command
             return self::SUCCESS;
         }
 
-        if (! $this->wantsJson()) {
+        $quiet = $this->wantsJson() || $this->option('check') || $this->option('constraints');
+
+        abort_if($this->option('check') && ! $project->hasLockedVersion(), 1, 'No composer.lock found. Run composer install or update first.');
+
+        if (! $quiet) {
             $this->renderProject($project, $local);
         }
 
@@ -94,6 +100,14 @@ class LicenseCommand extends Command
             return $license ? self::SUCCESS : self::FAILURE;
         }
 
+        if ($this->option('constraints')) {
+            return $this->outputConstraints($license, $eligibility, $plugins);
+        }
+
+        if ($this->option('check')) {
+            return $this->check($license, $eligibility, $installed, $plugins);
+        }
+
         if ($license === null) {
             warning(sprintf(
                 "The Craft license isn't owned by %s. Ask whoever owns it to add you to their organization, then run 'org:switch'.",
@@ -110,6 +124,72 @@ class LicenseCommand extends Command
         $this->renderRenewalSummary($license, $eligibility, $plugins);
 
         return $license ? self::SUCCESS : self::FAILURE;
+    }
+
+    /**
+     * Print a pin for every package an expired license caps, one per line,
+     * ready to pass to composer require.
+     *
+     * @param  array<string, mixed>|null  $license
+     * @param  Collection<int, array<string, mixed>>  $plugins
+     */
+    protected function outputConstraints(?array $license, ?UpdateEligibility $eligibility, Collection $plugins): int
+    {
+        abort_if($license === null, 1, "The Craft license isn't in your accounts, so its cap is unknown.");
+
+        $pins = collect();
+
+        if ($eligibility->hasExpired() && $eligibility->latestEligibleVersion()) {
+            $pins->push('craftcms/cms:'.$eligibility->latestEligibleVersion());
+        }
+
+        foreach ($plugins as $plugin) {
+            if ($plugin['expired'] && $plugin['package'] && $plugin['latestEligibleVersion']) {
+                $pins->push("{$plugin['package']}:{$plugin['latestEligibleVersion']}");
+            }
+        }
+
+        $pins->each(fn ($pin) => $this->line($pin));
+
+        return self::SUCCESS;
+    }
+
+    /**
+     * Compare the versions in composer.lock against what each license
+     * allows, and fail if any are newer.
+     *
+     * @param  array<string, mixed>|null  $license
+     * @param  Collection<int, array<string, mixed>>  $plugins
+     */
+    protected function check(?array $license, ?UpdateEligibility $eligibility, ?string $installed, Collection $plugins): int
+    {
+        abort_if($license === null, 1, "The Craft license isn't in your accounts, so it can't be checked.");
+
+        $problems = collect();
+
+        if ($eligibility->exceeds($installed)) {
+            $problems->push("craftcms/cms {$installed} is newer than its license allows (".($eligibility->latestEligibleVersion() ?? 'none').').');
+        }
+
+        foreach ($plugins->where('exceedsLicense', true) as $plugin) {
+            $problems->push(($plugin['package'] ?? $plugin['handle'])." {$plugin['version']} is newer than its license allows (".($plugin['latestEligibleVersion'] ?? 'none').').');
+        }
+
+        $unchecked = $plugins->where('status', 'not-found')->pluck('handle');
+
+        if ($unchecked->isNotEmpty()) {
+            warning('Not checked, as their licenses aren\'t in your accounts: '.$unchecked->join(', ').'.');
+        }
+
+        if ($problems->isNotEmpty()) {
+            $problems->each(fn ($problem) => warning($problem));
+
+            return self::FAILURE;
+        }
+
+        info('Every installed version is within its license.');
+
+        return self::SUCCESS;
     }
 
     /**

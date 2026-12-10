@@ -291,3 +291,29 @@ it('caps expired licenses at their last allowed version, not the last release be
         'exceedsLicense' => false,
     ]);
 });
+
+it('prints a pin for each package an expired license caps', function () {
+    CarbonImmutable::setTestNow('2026-12-10');
+
+    $this->artisan('license', ['path' => fakeCappedProject('5.12.0', '5.1.0'), '--constraints' => true])
+        ->expectsOutput('craftcms/cms:5.12.0')
+        ->expectsOutput('nystudio107/craft-seomatic:5.1.0')
+        ->assertSuccessful();
+});
+
+it('fails the check when composer.lock has versions past the license cap', function () {
+    CarbonImmutable::setTestNow('2026-12-10');
+
+    $this->artisan('license', ['path' => fakeCappedProject('5.12.3', '5.1.24'), '--check' => true])
+        ->expectsPromptsWarning('craftcms/cms 5.12.3 is newer than its license allows (5.12.0).')
+        ->expectsPromptsWarning('nystudio107/craft-seomatic 5.1.24 is newer than its license allows (5.1.0).')
+        ->assertFailed();
+});
+
+it('passes the check when every version is within its license', function () {
+    CarbonImmutable::setTestNow('2026-12-10');
+
+    $this->artisan('license', ['path' => fakeCappedProject('5.12.0', '5.1.0'), '--check' => true])
+        ->expectsPromptsInfo('Every installed version is within its license.')
+        ->assertSuccessful();
+});

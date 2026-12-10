@@ -96,11 +96,13 @@ It finds the project's license key the same way Craft does: the `CRAFT_LICENSE_K
 Plugin licenses are searched in the account that owns the Craft license first. Plugins that aren't on Packagist (private packages) show as such. Use `--no-plugins` to skip them.
 
 ```bash
-craft-console license --json   # everything above, for scripts
-craft-console license --key    # print the project's license key (no API call)
+craft-console license --json          # everything above, for scripts
+craft-console license --key           # print the project's license key (no API call)
+craft-console license --constraints   # print vendor/package:version pins for every package an expired license caps
+craft-console license --check         # exit 1 if composer.lock has a version newer than its license allows
 ```
 
-In `--json`, `latestEligibleBasis` says where each latest eligible version comes from: `perpetual`, `active`, `lastAllowedVersion`, or `releaseDate` (an estimate).
+`--constraints` prints one pin per line, so it can go straight to Composer: `composer require $(craft-console license --constraints)`. Run `--check` after `composer update` and before deploying. In `--json`, `latestEligibleBasis` says where each latest eligible version comes from: `perpetual`, `active`, `lastAllowedVersion`, or `releaseDate` (an estimate).
 
 ### Craft licenses
 
