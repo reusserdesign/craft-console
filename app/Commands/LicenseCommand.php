@@ -8,6 +8,7 @@ use App\Support\UpdateEligibility;
 use Illuminate\Support\Collection;
 
 use function Laravel\Prompts\info;
+use function Laravel\Prompts\search;
 use function Laravel\Prompts\table;
 use function Laravel\Prompts\warning;
 
@@ -44,7 +45,11 @@ class LicenseCommand extends Command
     {
         $project = CraftProject::detect($this->argument('path') ?? getcwd());
 
-        abort_if($project === null, 1, 'No Craft project found. Run this inside a Craft project, or pass its path.');
+        if ($project === null) {
+            abort_unless($this->canSearch(), 1, 'No Craft project found. Run this inside a Craft project, or pass its path.');
+
+            return $this->showSearchedLicense();
+        }
 
         // Read CRAFT_CONSOLE_* settings from this project's .env, even when
         // it was passed as a path rather than being the working directory.
@@ -124,6 +129,110 @@ class LicenseCommand extends Command
         $this->renderRenewalSummary($license, $eligibility, $plugins);
 
         return $license ? self::SUCCESS : self::FAILURE;
+    }
+
+    /**
+     * Determine if a license can be picked by searching, instead of from a
+     * project: only when someone is at the keyboard, no path was given, and
+     * the output isn't meant for a script or for checking composer.lock.
+     */
+    protected function canSearch(): bool
+    {
+        return $this->input->isInteractive()
+            && $this->argument('path') === null
+            && ! $this->wantsJson()
+            && ! $this->option('check')
+            && ! $this->option('constraints');
+    }
+
+    /**
+     * Let the user search their Craft licenses, then show the one picked.
+     */
+    protected function showSearchedLicense(): int
+    {
+        [$license, $owner] = $this->searchLicenses($this->searchContexts());
+
+        if ($this->option('key')) {
+            $this->line((string) ($license['key'] ?? ''));
+
+            return self::SUCCESS;
+        }
+
+        $releases = $this->spin(
+            fn () => $this->craftnet->package('craftcms/cms', ['include' => 'releases'])['releases'] ?? [],
+            'Retrieving Craft releases',
+        );
+
+        $eligibility = new UpdateEligibility($license, $releases);
+
+        $this->renderLicense($license, $eligibility, null);
+        $this->renderVerdict($license, $eligibility, null);
+        $this->renderRenewalSummary($license, $eligibility, collect());
+
+        $this->line('  <comment>License key</comment> (use --key to output only the key):');
+        $this->line('  '.($license['key'] ?? '—'));
+        $this->newLine();
+
+        return self::SUCCESS;
+    }
+
+    /**
+     * Search Craft licenses in the given accounts as the user types, and
+     * return the license picked and the organization that owns it.
+     *
+     * @param  Collection<int, string|null>  $contexts
+     * @return array{0: array<string, mixed>, 1: string|null}
+     */
+    protected function searchLicenses(Collection $contexts): array
+    {
+        $found = [];
+        $cache = [];
+
+        $choice = search(
+            label: 'No Craft project here. Which license?',
+            options: function (string $value) use ($contexts, &$found, &$cache) {
+                $value = trim($value);
+
+                return $cache[$value] ??= $contexts->flatMap(function (?string $org) use ($value, &$found) {
+                    try {
+                        $licenses = $this->craftnet->cmsLicenses($org, array_filter(['search' => $value, 'perPage' => 10]))['licenses'] ?? [];
+                    } catch (CraftnetException $e) {
+                        if ($e->isNotAccessible()) {
+                            return [];
+                        }
+
+                        throw $e;
+                    }
+
+                    return collect($licenses)->mapWithKeys(function (array $license) use ($org, &$found) {
+                        $id = ($org ?? '~').':'.$license['id'];
+                        $found[$id] = [$license, $org];
+
+                        return [$id => $this->searchLabel($license, $org)];
+                    })->all();
+                })->all();
+            },
+            placeholder: 'Search by domain, key, email or notes',
+            scroll: 10,
+            hint: 'Searching '.$contexts->map(fn ($org) => $this->contextLabel($org))->join(', ', ' and '),
+        );
+
+        return $found[$choice];
+    }
+
+    /**
+     * Describe a license in the search results.
+     *
+     * @param  array<string, mixed>  $license
+     */
+    protected function searchLabel(array $license, ?string $org): string
+    {
+        return collect([
+            ($license['domain'] ?? null) ?: ($license['notes'] ?? null) ?: $this->shortKey($license['key'] ?? null),
+            ucfirst((string) ($license['editionHandle'] ?? '')),
+            'updates until '.$this->expiry($license),
+            $org,
+        ])->filter()->join(' · ');
     }
 
     /**
@@ -283,13 +392,15 @@ class LicenseCommand extends Command
             ['Last activity', $this->date($license['lastActivityOn'] ?? null)],
         ]);
 
-        $installedMajor = UpdateEligibility::majorOf($installed);
+        // Without a project, the version Craft Console last saw stands in.
+        $running = $installed ?? $license['lastVersion'] ?? null;
+        $installedMajor = UpdateEligibility::majorOf($running);
 
         table(
             ['Craft', 'Latest eligible', 'Latest release', 'Needs renewal'],
-            $eligibility->majors($installed)
+            $eligibility->majors($running)
                 ->map(fn ($row) => [
-                    $row['major'].'.x'.($row['major'] === $installedMajor ? ' (installed)' : ''),
+                    $row['major'].'.x'.($row['major'] === $installedMajor ? ($installed ? ' (installed)' : ' (last seen)') : ''),
                     $row['latestEligibleVersion'] ?? 'None',
                     $row['latestVersion'],
                     match (true) {
@@ -307,22 +418,22 @@ class LicenseCommand extends Command
      *
      * @param  array<string, mixed>  $license
      */
-    protected function renderVerdict(array $license, UpdateEligibility $eligibility, CraftProject $project): void
+    protected function renderVerdict(array $license, UpdateEligibility $eligibility, ?CraftProject $project): void
     {
-        $installed = $project->craftVersion();
+        $installed = $project?->craftVersion() ?? $license['lastVersion'] ?? null;
         $major = UpdateEligibility::majorOf($installed);
         $current = $eligibility->majors($installed)->firstWhere('major', $major);
         $eligible = $current['latestEligibleVersion'] ?? $eligibility->latestEligibleVersion();
         $latest = $eligibility->latestVersion();
         $price = $this->renewalPrice($license);
 
-        if ($eligibility->exceeds($installed) && $project->hasLockedVersion()) {
+        if ($eligibility->exceeds($installed) && $project?->hasLockedVersion()) {
             warning($eligible
                 ? "Craft {$installed} is newer than this license allows ({$eligible}). Renew ({$price}) or the control panel will flag it."
                 : "No Craft {$major} release is covered by this license. Renew ({$price}) or the control panel will flag it.");
         }
 
-        $edition = $project->edition();
+        $edition = $project?->edition();
 
         if ($edition && filled($license['editionHandle'] ?? null) && strcasecmp($edition, $license['editionHandle']) !== 0) {
             warning("The project runs Craft {$edition}, but the license is for Craft {$license['editionHandle']}.");

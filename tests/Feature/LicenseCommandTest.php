@@ -135,6 +135,43 @@ it('fails outside a Craft project', function () {
         ->toThrow(ConsoleException::class, 'No Craft project found.');
 });
 
+it('fails outside a Craft project when nobody can pick a license', function () {
+    expect(fn () => $this->artisan('license', ['--no-interaction' => true])->run())
+        ->toThrow(ConsoleException::class, 'No Craft project found.');
+});
+
+it('searches your licenses when there is no Craft project', function () {
+    $this->config->set('organizations', ['acme']);
+
+    Http::fake([
+        craftnet('org/acme/licenses/cms*') => Http::response(licensePage([cmsLicense([
+            'id' => 7,
+            'domain' => 'acme.com',
+            'org' => 'acme',
+            'expiresOn' => '2026-04-01T00:00:00+00:00',
+            'expired' => true,
+            'lastVersion' => '5.7.1',
+            'lastAllowedVersion' => '5.7.1',
+        ])])),
+        craftnet('licenses/cms*') => Http::response(licensePage([])),
+        craftnet('package/craftcms/cms*') => $this->releases,
+    ]);
+
+    $this->artisan('license')
+        ->expectsSearch('No Craft project here. Which license?', 'acme:7', 'acme', [
+            'acme:7' => 'acme.com · Pro · updates until 2026-04-01 (expired) · acme',
+        ])
+        ->expectsPromptsTable(
+            ['Craft', 'Latest eligible', 'Latest release', 'Needs renewal'],
+            [['5.x (last seen)', '5.7.1', '5.12.3', 'Yes (3 newer releases)']],
+        )
+        ->expectsPromptsWarning('Updates ended 2026-04-01. This site can update as far as Craft 5.7.1. Renewing ($99.00/year) unlocks Craft 5.12.3.')
+        ->assertSuccessful();
+
+    Http::assertSent(fn (Request $request) => str_contains($request->url(), 'org/acme/licenses/cms')
+        && $request['search'] === 'acme');
+});
+
 it('reports plugin licenses alongside the Craft license', function () {
     $path = fakeCraftProject('5.7.1', [
         '.env' => "SEOMATIC_LICENSE=SEOKEY123\n",
