@@ -113,7 +113,10 @@ it('searches the organizations you have used when the license is not personal', 
 it('explains when nobody you can see owns the license', function () {
     $path = fakeCraftProject();
 
-    Http::fake([craftnet('licenses/cms*') => Http::response(licensePage([]))]);
+    Http::fake([
+        craftnet('licenses/cms*') => Http::response(licensePage([])),
+        craftnet('package/craftcms/cms*') => $this->releases,
+    ]);
 
     $this->artisan('license', ['path' => $path])
         ->expectsPromptsWarning("The Craft license isn't owned by your personal account. Ask whoever owns it to add you to their organization, then run 'org:switch'.")
@@ -351,6 +354,91 @@ it('passes the check when every version is within its license', function () {
     CarbonImmutable::setTestNow('2026-12-10');
 
     $this->artisan('license', ['path' => fakeCappedProject('5.12.0', '5.1.0'), '--check' => true])
+        ->expectsPromptsInfo('Every installed version is within its license, with no known security advisories.')
+        ->assertSuccessful();
+});
+
+/**
+ * Packagist advisories: a critical Craft one fixed in 5.12.3, after the
+ * 5.12.0 cap in fakeCappedProject(), and a SEOmatic one fixed in 5.1.24.
+ */
+function advisories(): array
+{
+    return [
+        'craftcms/cms' => [[
+            'advisoryId' => 'PKSA-1',
+            'title' => 'Unauthenticated SQL injection via GraphQL',
+            'cve' => 'CVE-2026-0001',
+            'link' => 'https://example.com/PKSA-1',
+            'affectedVersions' => '>=5.0.0,<5.12.3|>=4.0.0,<4.16.9',
+            'severity' => 'critical',
+            'reportedAt' => '2026-12-10 18:03:22',
+        ], [
+            'advisoryId' => 'PKSA-2',
+            'title' => 'An old XSS',
+            'cve' => null,
+            'affectedVersions' => '<3.4.0',
+            'severity' => 'medium',
+        ]],
+        'nystudio107/craft-seomatic' => [[
+            'advisoryId' => 'PKSA-3',
+            'title' => 'Cross-site scripting in SEOmatic',
+            'cve' => null,
+            'affectedVersions' => '>=5.0.0,<5.1.24',
+            'severity' => 'high',
+        ]],
+    ];
+}
+
+it('warns about security advisories and whether the fix needs a renewal', function () {
+    CarbonImmutable::setTestNow('2026-12-10');
+    $this->advisories = advisories();
+
+    $this->artisan('license', ['path' => fakeCappedProject('5.12.0', '5.1.0')])
+        ->expectsPromptsWarning('Craft 5.12.0 is affected by 1 critical security advisory: Unauthenticated SQL injection via GraphQL (CVE-2026-0001). Fixed in 5.12.3, which needs a license renewal ($99.00/year).')
+        ->expectsPromptsWarning('seomatic 5.1.0 is affected by 1 high security advisory: Cross-site scripting in SEOmatic. Fixed in 5.1.24, which needs a license renewal ($39.00/year).')
+        ->assertSuccessful();
+
+    Http::assertSent(fn (Request $request) => str_starts_with($request->url(), 'https://packagist.org/api/security-advisories/')
+        && $request['packages'] === ['craftcms/cms', 'nystudio107/craft-seomatic']);
+});
+
+it('reports security advisories in JSON', function () {
+    CarbonImmutable::setTestNow('2026-12-10');
+    $this->advisories = advisories();
+
+    $this->withoutMockingConsoleOutput()->artisan('license', ['path' => fakeCappedProject('5.12.0', '5.1.0'), '--json' => true]);
+
+    $json = json_decode(Artisan::output(), true);
+
+    expect($json['security'])->toMatchArray(['checked' => true, 'error' => null])
+        ->and($json['security']['craft'])->toMatchArray([
+            'version' => '5.12.0',
+            'severity' => 'critical',
+            'fixedInVersion' => '5.12.3',
+            'fixNeedsRenewal' => true,
+        ])
+        ->and($json['security']['craft']['advisories'])->toHaveCount(1)
+        ->and($json['plugins'][0]['security'])->toMatchArray(['severity' => 'high', 'fixedInVersion' => '5.1.24']);
+});
+
+it('fails the check when an installed version has a security advisory', function () {
+    CarbonImmutable::setTestNow('2026-12-10');
+    $this->advisories = advisories();
+
+    $this->artisan('license', ['path' => fakeCappedProject('5.12.0', '5.1.0'), '--check' => true])
+        ->expectsPromptsWarning('craftcms/cms 5.12.0 is affected by 1 critical security advisory: Unauthenticated SQL injection via GraphQL (CVE-2026-0001). Fixed in 5.12.3, which needs a license renewal ($99.00/year).')
+        ->expectsPromptsWarning('nystudio107/craft-seomatic 5.1.0 is affected by 1 high security advisory: Cross-site scripting in SEOmatic. Fixed in 5.1.24, which needs a license renewal ($39.00/year).')
+        ->assertFailed();
+});
+
+it('skips security advisories with --no-advisories', function () {
+    CarbonImmutable::setTestNow('2026-12-10');
+    $this->advisories = advisories();
+
+    $this->artisan('license', ['path' => fakeCappedProject('5.12.0', '5.1.0'), '--check' => true, '--no-advisories' => true])
         ->expectsPromptsInfo('Every installed version is within its license.')
         ->assertSuccessful();
+
+    Http::assertNotSent(fn (Request $request) => str_contains($request->url(), 'packagist.org'));
 });

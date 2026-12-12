@@ -27,6 +27,7 @@ class LicenseCommand extends Command
         {--personal : Only look in your personal account}
         {--key : Only output the Craft license key}
         {--no-plugins : Skip plugin licenses}
+        {--no-advisories : Skip checking Packagist for security advisories}
         {--check : Exit with an error if an installed version is newer than its license allows}
         {--constraints : Print a vendor/package:version pin for each package an expired license caps}
         {--json : Output raw JSON}';
@@ -86,19 +87,32 @@ class LicenseCommand extends Command
         // Plugin licenses usually live in the same account as the Craft one.
         $pluginContexts = $license ? $contexts->sortBy(fn ($org) => $org === $owner ? 0 : 1)->values() : $contexts;
 
-        $releases = $license ? $this->spin(
+        $releases = $this->spin(
             fn () => $this->craftnet->package('craftcms/cms', ['include' => 'releases'])['releases'] ?? [],
             'Retrieving Craft releases',
-        ) : [];
+        );
 
         $eligibility = $license ? new UpdateEligibility($license, $releases) : null;
         $installed = $project->craftVersion();
 
-        $plugins = $this->option('no-plugins') ? collect() : $this->pluginReports($project, $pluginContexts, $license);
+        // Pins are about licenses alone, so they don't need advisories.
+        $advisories = $this->option('constraints') ? null : $this->lookUpAdvisories([
+            'craftcms/cms',
+            ...($this->option('no-plugins') ? [] : array_column($project->plugins(), 'package')),
+        ]);
+
+        $craftAudit = $this->securityAudit('craftcms/cms', $installed, $releases, $advisories, $eligibility);
+
+        $plugins = $this->option('no-plugins') ? collect() : $this->pluginReports($project, $pluginContexts, $license, $advisories);
 
         if ($this->wantsJson()) {
             $this->outputJson([
                 ...$this->jsonSummary($project, $local, $license, $eligibility),
+                'security' => [
+                    'checked' => $advisories !== null,
+                    'error' => $this->advisoryError,
+                    'craft' => $craftAudit,
+                ],
                 'plugins' => $plugins->all(),
             ]);
 
@@ -110,7 +124,7 @@ class LicenseCommand extends Command
         }
 
         if ($this->option('check')) {
-            return $this->check($license, $eligibility, $installed, $plugins);
+            return $this->check($license, $eligibility, $installed, $plugins, $craftAudit);
         }
 
         if ($license === null) {
@@ -124,11 +138,30 @@ class LicenseCommand extends Command
             $this->renderVerdict($license, $eligibility, $project);
         }
 
+        $this->renderAdvisoryStatus($craftAudit, $license);
+
         $this->renderPlugins($plugins);
 
         $this->renderRenewalSummary($license, $eligibility, $plugins);
 
         return $license ? self::SUCCESS : self::FAILURE;
+    }
+
+    /**
+     * Warn about advisories affecting Craft, or that they couldn't be checked.
+     *
+     * @param  array<string, mixed>|null  $audit
+     * @param  array<string, mixed>|null  $license
+     */
+    protected function renderAdvisoryStatus(?array $audit, ?array $license, string $suffix = ''): void
+    {
+        if ($this->advisoryError !== null) {
+            warning("Security advisories weren't checked: {$this->advisoryError}");
+        }
+
+        if ($audit['advisories'] ?? []) {
+            warning($this->advisoryMessage('Craft', $audit, $license, $suffix));
+        }
     }
 
     /**
@@ -164,9 +197,11 @@ class LicenseCommand extends Command
         );
 
         $eligibility = new UpdateEligibility($license, $releases);
+        $audit = $this->securityAudit('craftcms/cms', $license['lastVersion'] ?? null, $releases, $this->lookUpAdvisories(['craftcms/cms']), $eligibility);
 
         $this->renderLicense($license, $eligibility, null);
         $this->renderVerdict($license, $eligibility, null);
+        $this->renderAdvisoryStatus($audit, $license, ' (last seen running)');
         $this->renderRenewalSummary($license, $eligibility, collect());
 
         $this->line('  <comment>License key</comment> (use --key to output only the key):');
@@ -269,8 +304,9 @@ class LicenseCommand extends Command
      *
      * @param  array<string, mixed>|null  $license
      * @param  Collection<int, array<string, mixed>>  $plugins
+     * @param  array<string, mixed>|null  $craftAudit
      */
-    protected function check(?array $license, ?UpdateEligibility $eligibility, ?string $installed, Collection $plugins): int
+    protected function check(?array $license, ?UpdateEligibility $eligibility, ?string $installed, Collection $plugins, ?array $craftAudit): int
     {
         abort_if($license === null, 1, "The Craft license isn't in your accounts, so it can't be checked.");
 
@@ -282,6 +318,20 @@ class LicenseCommand extends Command
 
         foreach ($plugins->where('exceedsLicense', true) as $plugin) {
             $problems->push(($plugin['package'] ?? $plugin['handle'])." {$plugin['version']} is newer than its license allows (".($plugin['latestEligibleVersion'] ?? 'none').').');
+        }
+
+        if ($craftAudit['advisories'] ?? []) {
+            $problems->push($this->advisoryMessage('craftcms/cms', $craftAudit, $license));
+        }
+
+        foreach ($plugins as $plugin) {
+            if ($plugin['security']['advisories'] ?? []) {
+                $problems->push($this->advisoryMessage($plugin['package'] ?? $plugin['handle'], $plugin['security'], $plugin['license']));
+            }
+        }
+
+        if ($this->advisoryError !== null) {
+            warning("Security advisories weren't checked: {$this->advisoryError}");
         }
 
         $unchecked = $plugins->where('status', 'not-found')->pluck('handle');
@@ -296,7 +346,9 @@ class LicenseCommand extends Command
             return self::FAILURE;
         }
 
-        info('Every installed version is within its license.');
+        info($this->option('no-advisories') || $this->advisoryError !== null
+            ? 'Every installed version is within its license.'
+            : 'Every installed version is within its license, with no known security advisories.');
 
         return self::SUCCESS;
     }

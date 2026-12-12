@@ -12,13 +12,19 @@ use Tests\TestCase;
 |
 | Every test gets a fresh config file in tests/.craft-console that is
 | logged in as a fake user, and stray HTTP requests are blocked so no
-| test can reach the real Craftnet API.
+| test can reach the real Craftnet API. Packagist reports no security
+| advisories unless a test sets $this->advisories.
 |
 */
 
 uses(TestCase::class)
     ->beforeEach(function () {
         Http::preventStrayRequests();
+
+        // Registered first, so it answers before any test's own fakes.
+        Http::fake([
+            'https://packagist.org/api/security-advisories/*' => fn () => Http::response(['advisories' => $this->advisories ?? []]),
+        ]);
 
         $this->config = resolve(ConfigRepository::class)
             ->flush()

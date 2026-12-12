@@ -19,6 +19,7 @@
         "php": "^8.4.1"
     },
     "require-dev": {
+        "composer/semver": "^3.6",
         "guzzlehttp/guzzle": "^7.8",
         "illuminate/http": "^13.0",
         "laravel-zero/foundation": "^13.0",

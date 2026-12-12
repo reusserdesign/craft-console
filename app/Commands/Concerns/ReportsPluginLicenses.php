@@ -2,8 +2,11 @@
 
 namespace App\Commands\Concerns;
 
+use App\Clients\Packagist;
 use App\Exceptions\CraftnetException;
+use App\Exceptions\PackagistException;
 use App\Support\CraftProject;
+use App\Support\SecurityAudit;
 use App\Support\UpdateEligibility;
 use Illuminate\Support\Collection;
 
@@ -14,13 +17,103 @@ use function Laravel\Prompts\warning;
 trait ReportsPluginLicenses
 {
     /**
+     * Why the security advisories couldn't be checked, if they couldn't.
+     */
+    protected ?string $advisoryError = null;
+
+    /**
+     * Look up the security advisories for the given packages, or return
+     * null when they were skipped or Packagist couldn't be reached.
+     *
+     * @param  array<int, string|null>  $packages
+     * @return array<string, array<int, array<string, mixed>>>|null
+     */
+    protected function lookUpAdvisories(array $packages): ?array
+    {
+        if ($this->option('no-advisories')) {
+            return null;
+        }
+
+        try {
+            return $this->spin(
+                fn () => app(Packagist::class)->securityAdvisories(array_filter($packages)),
+                'Checking security advisories',
+            );
+        } catch (PackagistException $e) {
+            $this->advisoryError = $e->getMessage();
+
+            return null;
+        }
+    }
+
+    /**
+     * Audit an installed version against its package's advisories. Returns
+     * null when the advisories weren't checked or the version isn't known.
+     *
+     * @param  array<string, array<int, array<string, mixed>>>|null  $advisories
+     * @param  array<int, array<string, mixed>>  $releases
+     * @return array<string, mixed>|null
+     */
+    protected function securityAudit(?string $package, ?string $version, array $releases, ?array $advisories, ?UpdateEligibility $eligibility): ?array
+    {
+        if ($advisories === null || blank($package)) {
+            return null;
+        }
+
+        $audit = (new SecurityAudit($advisories[$package] ?? [], collect($releases)->pluck('version')->filter()->all()))->audit($version);
+
+        if ($audit === null) {
+            return null;
+        }
+
+        return [
+            ...$audit,
+            'fixNeedsRenewal' => $eligibility !== null && $audit['fixedInVersion'] !== null && $eligibility->exceeds($audit['fixedInVersion']),
+        ];
+    }
+
+    /**
+     * Describe the advisories affecting a package, and what fixing them takes.
+     *
+     * @param  array<string, mixed>  $audit
+     * @param  array<string, mixed>|null  $license
+     */
+    protected function advisoryMessage(string $name, array $audit, ?array $license, string $suffix = ''): string
+    {
+        $advisories = collect($audit['advisories']);
+        $count = $advisories->count();
+
+        $summary = $count === 1
+            ? trim('1 '.($advisories[0]['severity'] ?? '').' security advisory')
+            : "{$count} security advisories (".$advisories->countBy(fn ($a) => $a['severity'] ?? 'unrated')->map(fn ($n, $severity) => "{$n} {$severity}")->join(', ').')';
+
+        $titles = $advisories->take(3)->map(fn ($a) => ($a['title'] ?? $a['id']).(filled($a['cve']) ? " ({$a['cve']})" : ''));
+
+        if ($count > 3) {
+            $titles->push('and '.($count - 3).' more');
+        }
+
+        $fixed = $audit['fixedInVersion'];
+
+        $fix = match (true) {
+            $fixed === null => $count === 1 ? 'No release fixes it yet.' : 'No release fixes them all yet.',
+            $audit['fixNeedsRenewal'] => "Fixed in {$fixed}, which needs a license renewal (".$this->renewalPrice($license).').',
+            $license !== null && ($license['expirable'] ?? false) => "Fixed in {$fixed}, which this license covers.",
+            default => "Fixed in {$fixed}.",
+        };
+
+        return "{$name} {$audit['version']}{$suffix} is affected by {$summary}: {$titles->join('; ')}. {$fix}";
+    }
+
+    /**
      * Look up the license and releases for every plugin in the project.
      *
      * @param  Collection<int, string|null>  $contexts
      * @param  array<string, mixed>|null  $cmsLicense
+     * @param  array<string, array<int, array<string, mixed>>>|null  $advisories
      * @return Collection<int, array<string, mixed>>
      */
-    protected function pluginReports(CraftProject $project, Collection $contexts, ?array $cmsLicense): Collection
+    protected function pluginReports(CraftProject $project, Collection $contexts, ?array $cmsLicense, ?array $advisories = null): Collection
     {
         $plugins = collect($project->plugins());
 
@@ -29,7 +122,7 @@ trait ReportsPluginLicenses
         }
 
         return $this->spin(
-            fn () => $plugins->map(fn (array $plugin) => $this->pluginReport($plugin, $contexts, $cmsLicense)),
+            fn () => $plugins->map(fn (array $plugin) => $this->pluginReport($plugin, $contexts, $cmsLicense, $advisories)),
             "Checking {$plugins->count()} plugins",
         );
     }
@@ -40,9 +133,10 @@ trait ReportsPluginLicenses
      * @param  array{handle: string, package: ?string, version: ?string, edition: ?string, enabled: bool, licenseKey: ?string}  $plugin
      * @param  Collection<int, string|null>  $contexts
      * @param  array<string, mixed>|null  $cmsLicense
+     * @param  array<string, array<int, array<string, mixed>>>|null  $advisories
      * @return array<string, mixed>
      */
-    protected function pluginReport(array $plugin, Collection $contexts, ?array $cmsLicense): array
+    protected function pluginReport(array $plugin, Collection $contexts, ?array $cmsLicense, ?array $advisories = null): array
     {
         $license = null;
 
@@ -87,6 +181,7 @@ trait ReportsPluginLicenses
             'majors' => $license ? $eligibility->majors($plugin['version'])->all() : [],
             'exceedsLicense' => $license !== null && $eligibility->exceeds($plugin['version']),
             'expired' => $license !== null && $eligibility->hasExpired(),
+            'security' => $this->securityAudit($plugin['package'], $plugin['version'], $releases ?? [], $advisories, $license ? $eligibility : null),
             'attachedToOtherCraftLicense' => $license && $cmsLicense
                 && filled($license['cmsLicenseId'] ?? null)
                 && (int) $license['cmsLicenseId'] !== (int) $cmsLicense['id'],
@@ -127,6 +222,10 @@ trait ReportsPluginLicenses
 
             if ($report['exceedsLicense']) {
                 warning("{$handle} {$report['version']} is newer than its license allows (".($report['latestEligibleVersion'] ?? 'none').').');
+            }
+
+            if ($report['security']['advisories'] ?? []) {
+                warning($this->advisoryMessage($handle, $report['security'], $report['license']));
             }
 
             if ($licensedEdition && $report['edition'] && strcasecmp($licensedEdition, $report['edition']) !== 0) {
