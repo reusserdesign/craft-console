@@ -197,12 +197,23 @@ class LicenseCommand extends Command
         );
 
         $eligibility = new UpdateEligibility($license, $releases);
-        $audit = $this->securityAudit('craftcms/cms', $license['lastVersion'] ?? null, $releases, $this->lookUpAdvisories(['craftcms/cms']), $eligibility);
+
+        $pluginLicenses = $this->option('no-plugins') ? collect() : $this->attachedPluginLicenses($license, $owner);
+        $plugins = $this->pluginsFromLicenses($pluginLicenses);
+
+        $advisories = $this->lookUpAdvisories(['craftcms/cms', ...$plugins->pluck('package')->all()]);
+        $audit = $this->securityAudit('craftcms/cms', $license['lastVersion'] ?? null, $releases, $advisories, $eligibility);
+
+        $reports = $plugins->isEmpty() ? collect() : $this->spin(
+            fn () => $plugins->map(fn (array $plugin, int $i) => $this->pluginReport($plugin, collect(), $license, $advisories, $pluginLicenses[$i])),
+            "Checking {$plugins->count()} plugins",
+        );
 
         $this->renderLicense($license, $eligibility, null);
         $this->renderVerdict($license, $eligibility, null);
         $this->renderAdvisoryStatus($audit, $license, ' (last seen running)');
-        $this->renderRenewalSummary($license, $eligibility, collect());
+        $this->renderPlugins($reports, lastSeen: true);
+        $this->renderRenewalSummary($license, $eligibility, $reports);
 
         $this->line('  <comment>License key</comment> (use --key to output only the key):');
         $this->line('  '.($license['key'] ?? '—'));
@@ -479,9 +490,12 @@ class LicenseCommand extends Command
         $latest = $eligibility->latestVersion();
         $price = $this->renewalPrice($license);
 
-        if ($eligibility->exceeds($installed) && $project?->hasLockedVersion()) {
+        // Without a project, the version Craft Console last saw stands in.
+        $seen = $project === null ? ' (last seen running)' : '';
+
+        if ($eligibility->exceeds($installed) && ($project === null || $project->hasLockedVersion())) {
             warning($eligible
-                ? "Craft {$installed} is newer than this license allows ({$eligible}). Renew ({$price}) or the control panel will flag it."
+                ? "Craft {$installed}{$seen} is newer than this license allows ({$eligible}). Renew ({$price}) or the control panel will flag it."
                 : "No Craft {$major} release is covered by this license. Renew ({$price}) or the control panel will flag it.");
         }
 

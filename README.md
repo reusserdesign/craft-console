@@ -82,7 +82,7 @@ craft-console license
 craft-console license ~/Sites/other-site
 ```
 
-Run it outside a Craft project (with no path) and it opens a search of your Craft licenses instead: type part of a domain, key, email or note, pick a license, and it shows that license with the version it was last seen running in place of the installed one.
+Run it outside a Craft project (with no path) and it opens a search of your Craft licenses instead: type part of a domain, key, email or note, pick a license, and it shows that license with the version it was last seen running in place of the installed one, plus the plugin licenses attached to it (found by reading every plugin license in the account that owns it), each with the plugin version Craft Console last saw.
 
 It finds the project's license key the same way Craft does: the `CRAFT_LICENSE_KEY` environment variable (from your shell or the project's `.env`), then the file at `CRAFT_LICENSE_KEY_PATH`, then `config/license.key`. It looks the key up in your personal account, the current organization and every organization you've switched to, then shows:
 

@@ -2,6 +2,7 @@
 
 namespace App\Commands\Concerns;
 
+use App\Clients\Craftnet;
 use App\Clients\Packagist;
 use App\Exceptions\CraftnetException;
 use App\Exceptions\PackagistException;
@@ -128,19 +129,79 @@ trait ReportsPluginLicenses
     }
 
     /**
+     * Find the plugin licenses attached to a Craft license. The API can't
+     * filter by Craft license, so this reads every plugin license in the
+     * account that owns it.
+     *
+     * @param  array<string, mixed>  $cmsLicense
+     * @return Collection<int, array<string, mixed>>
+     */
+    protected function attachedPluginLicenses(array $cmsLicense, ?string $owner): Collection
+    {
+        return $this->spin(function () use ($cmsLicense, $owner) {
+            $attached = collect();
+            $page = 1;
+
+            do {
+                $result = $this->craftnet->pluginLicenses($owner, [
+                    'includeTrials' => 1,
+                    'perPage' => Craftnet::MAX_PER_PAGE,
+                    'page' => $page,
+                ]);
+
+                $attached->push(...collect($result['licenses'] ?? [])
+                    ->filter(fn ($license) => (int) ($license['cmsLicenseId'] ?? 0) === (int) $cmsLicense['id']));
+            } while ($page++ < ($result['totalPages'] ?? 1));
+
+            return $attached->sortBy('pluginHandle')->values();
+        }, 'Finding the plugin licenses attached to this Craft license');
+    }
+
+    /**
+     * Describe the plugins behind the given plugin licenses as a project
+     * would, using the version Craft Console last saw running.
+     *
+     * @param  Collection<int, array<string, mixed>>  $licenses
+     * @return Collection<int, array{handle: string, package: ?string, version: ?string, edition: ?string, enabled: bool, licenseKey: ?string}>
+     */
+    protected function pluginsFromLicenses(Collection $licenses): Collection
+    {
+        if ($licenses->isEmpty()) {
+            return collect();
+        }
+
+        try {
+            $packages = collect($this->craftnet->pluginsByHandles($licenses->pluck('pluginHandle')->unique()->values()->all()))
+                ->mapWithKeys(fn ($plugin) => [$plugin['handle'] ?? '' => $plugin['packageName'] ?? null]);
+        } catch (CraftnetException) {
+            // Without package names there are no releases or advisories,
+            // but the licenses themselves are still worth showing.
+            $packages = collect();
+        }
+
+        return $licenses->map(fn (array $license) => [
+            'handle' => $license['pluginHandle'],
+            'package' => $packages[$license['pluginHandle']] ?? null,
+            'version' => filled($license['lastVersion'] ?? null) ? ltrim((string) $license['lastVersion'], 'v') : null,
+            'edition' => $license['edition'] ?? null,
+            'enabled' => true,
+            'licenseKey' => $license['key'] ?? null,
+        ]);
+    }
+
+    /**
      * Build the report for a single plugin.
      *
      * @param  array{handle: string, package: ?string, version: ?string, edition: ?string, enabled: bool, licenseKey: ?string}  $plugin
      * @param  Collection<int, string|null>  $contexts
      * @param  array<string, mixed>|null  $cmsLicense
      * @param  array<string, array<int, array<string, mixed>>>|null  $advisories
+     * @param  array<string, mixed>|null  $license  The plugin's license, when it's already known.
      * @return array<string, mixed>
      */
-    protected function pluginReport(array $plugin, Collection $contexts, ?array $cmsLicense, ?array $advisories = null): array
+    protected function pluginReport(array $plugin, Collection $contexts, ?array $cmsLicense, ?array $advisories = null, ?array $license = null): array
     {
-        $license = null;
-
-        if ($plugin['licenseKey']) {
+        if ($license === null && $plugin['licenseKey']) {
             [$license] = $this->findOwnedLicense(
                 $plugin['licenseKey'],
                 $contexts,
@@ -175,7 +236,12 @@ trait ReportsPluginLicenses
                 default => 'no-key',
             },
             'onPackagist' => $releases !== null,
-            'latestEligibleVersion' => $license ? ($current['latestEligibleVersion'] ?? null) : null,
+            // With no version to go by, the newest the license allows in any major.
+            'latestEligibleVersion' => match (true) {
+                $license === null => null,
+                $plugin['version'] === null => $eligibility->latestEligibleVersion(),
+                default => $current['latestEligibleVersion'] ?? null,
+            },
             'latestEligibleBasis' => $license ? $eligibility->basis() : null,
             'latestVersion' => $eligibility->latestVersion(),
             'majors' => $license ? $eligibility->majors($plugin['version'])->all() : [],
@@ -192,15 +258,16 @@ trait ReportsPluginLicenses
      * Render the plugin table and any problems worth calling out.
      *
      * @param  Collection<int, array<string, mixed>>  $reports
+     * @param  bool  $lastSeen  Whether versions are the last ones Craft Console saw, rather than installed ones.
      */
-    protected function renderPlugins(Collection $reports): void
+    protected function renderPlugins(Collection $reports, bool $lastSeen = false): void
     {
         if ($reports->isEmpty()) {
             return;
         }
 
         table(
-            ['Plugin', 'Installed', 'Edition', 'Updates until', 'Latest eligible', 'Latest release', 'Renewal'],
+            ['Plugin', $lastSeen ? 'Last seen' : 'Installed', 'Edition', 'Updates until', 'Latest eligible', 'Latest release', 'Renewal'],
             $reports->map(fn (array $report) => [
                 $report['handle'].($report['enabled'] ? '' : ' (disabled)'),
                 $this->displayValue($report['version']),
@@ -221,11 +288,13 @@ trait ReportsPluginLicenses
             $licensedEdition = $report['license']['edition'] ?? null;
 
             if ($report['exceedsLicense']) {
-                warning("{$handle} {$report['version']} is newer than its license allows (".($report['latestEligibleVersion'] ?? 'none').').');
+                $seen = $lastSeen ? ' (last seen running)' : '';
+
+                warning("{$handle} {$report['version']}{$seen} is newer than its license allows (".($report['latestEligibleVersion'] ?? 'none').').');
             }
 
             if ($report['security']['advisories'] ?? []) {
-                warning($this->advisoryMessage($handle, $report['security'], $report['license']));
+                warning($this->advisoryMessage($handle, $report['security'], $report['license'], $lastSeen ? ' (last seen running)' : ''));
             }
 
             if ($licensedEdition && $report['edition'] && strcasecmp($licensedEdition, $report['edition']) !== 0) {

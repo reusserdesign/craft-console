@@ -164,6 +164,19 @@ class Craftnet
     }
 
     /**
+     * Get plugins from the Plugin Store by handle, including the Composer
+     * package each one is published as. This is the public endpoint the
+     * Craft control panel uses; it isn't part of the documented API.
+     *
+     * @param  array<int, string>  $handles
+     * @return array<int, array<string, mixed>>
+     */
+    public function pluginsByHandles(array $handles): array
+    {
+        return $this->get('plugin-store/plugins-by-handles', ['pluginHandles' => implode(',', $handles)], authenticate: false);
+    }
+
+    /**
      * Prefix the given path with the organization scope, if any.
      */
     protected function scoped(?string $org, string $path): string

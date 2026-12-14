@@ -157,7 +157,24 @@ it('searches your licenses when there is no Craft project', function () {
             'lastAllowedVersion' => '5.7.1',
         ])])),
         craftnet('licenses/cms*') => Http::response(licensePage([])),
+        // Two pages of plugin licenses: only seomatic is attached to license 7.
+        craftnet('org/acme/licenses/plugins?*page=1*') => Http::response(licensePage([
+            pluginLicense(['id' => 10, 'pluginHandle' => 'seomatic', 'cmsLicenseId' => 7, 'lastVersion' => '5.1.24', 'expiresOn' => '2026-04-01T00:00:00+00:00', 'expired' => true, 'lastAllowedVersion' => '5.1.0']),
+            pluginLicense(['id' => 11, 'pluginHandle' => 'formie', 'cmsLicenseId' => 8]),
+        ], total: 3, totalPages: 2)),
+        craftnet('org/acme/licenses/plugins?*page=2*') => Http::response(licensePage([
+            pluginLicense(['id' => 12, 'pluginHandle' => 'neo', 'cmsLicenseId' => 7, 'lastVersion' => null, 'renewalPrice' => '19.00']),
+        ], total: 3, totalPages: 2)),
+        craftnet('plugin-store/plugins-by-handles*') => Http::response([
+            ['handle' => 'seomatic', 'packageName' => 'nystudio107/craft-seomatic'],
+            ['handle' => 'neo', 'packageName' => 'spicyweb/craft-neo'],
+        ]),
         craftnet('package/craftcms/cms*') => $this->releases,
+        craftnet('package/nystudio107/craft-seomatic*') => Http::response(['releases' => [
+            ['version' => '5.1.24', 'time' => '2026-11-24 05:54:35'],
+            ['version' => '5.1.0', 'time' => '2026-01-01 00:00:00'],
+        ]]),
+        craftnet('package/spicyweb/craft-neo*') => Http::response(['releases' => [['version' => '5.4.0', 'time' => '2026-10-01 00:00:00']]]),
     ]);
 
     $this->artisan('license')
@@ -169,7 +186,18 @@ it('searches your licenses when there is no Craft project', function () {
             [['5.x (last seen)', '5.7.1', '5.12.3', 'Yes (3 newer releases)']],
         )
         ->expectsPromptsWarning('Updates ended 2026-04-01. This site can update as far as Craft 5.7.1. Renewing ($99.00/year) unlocks Craft 5.12.3.')
+        ->expectsPromptsTable(
+            ['Plugin', 'Last seen', 'Edition', 'Updates until', 'Latest eligible', 'Latest release', 'Renewal'],
+            [
+                ['neo', '—', 'standard', '2027-01-15', '5.4.0', '5.4.0', '$19.00/year'],
+                ['seomatic', '5.1.24', 'standard', '2026-04-01 (expired)', '5.1.0', '5.1.24', '$39.00/year'],
+            ],
+        )
+        ->expectsPromptsWarning('seomatic 5.1.24 (last seen running) is newer than its license allows (5.1.0).')
+        ->expectsPromptsInfo('Renewing all 3 licenses costs $157.00/year. 2 have lapsed (Craft, seomatic): $138.00 to renew.')
         ->assertSuccessful();
+
+    Http::assertNotSent(fn (Request $request) => str_contains($request->url(), 'package/verbb'));
 
     Http::assertSent(fn (Request $request) => str_contains($request->url(), 'org/acme/licenses/cms')
         && $request['search'] === 'acme');
